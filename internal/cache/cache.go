@@ -157,11 +157,17 @@ func (cm *CacheManager) ResolveNamespace(namespace string) string {
 	return namespace
 }
 
-// GenerateKey 根据命名空间和请求体生成缓存键。
-func (cm *CacheManager) GenerateKey(namespace string, requestBody []byte) string {
+// GenerateKey 根据命名空间与请求要素生成缓存键。
+func (cm *CacheManager) GenerateKey(namespace string, parts ...[]byte) string {
 	resolvedNamespace := cm.ResolveNamespace(namespace)
-	hash := sha256.Sum256(requestBody)
-	return fmt.Sprintf("%s:%s", resolvedNamespace, hex.EncodeToString(hash[:]))
+	h := sha256.New()
+	for i, part := range parts {
+		if i > 0 {
+			_, _ = h.Write([]byte{0})
+		}
+		_, _ = h.Write(part)
+	}
+	return fmt.Sprintf("%s:%s", resolvedNamespace, hex.EncodeToString(h.Sum(nil)))
 }
 
 func (cm *CacheManager) splitKey(key string) (string, []byte) {

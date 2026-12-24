@@ -38,6 +38,22 @@ type UpstreamConfig struct {
 	Timeout int    `json:"timeout"`
 }
 
+// RedactedURL 返回去掉凭据与查询参数后的上游地址，避免日志泄露敏感信息。
+func (u UpstreamConfig) RedactedURL() string {
+	parsed, err := url.Parse(strings.TrimSpace(u.URL))
+	if err != nil {
+		return "<invalid-url>"
+	}
+	parsed.User = nil
+	hasQuery := parsed.RawQuery != ""
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	if hasQuery {
+		return parsed.String() + "?<redacted>"
+	}
+	return parsed.String()
+}
+
 // CacheConfig 缓存配置。
 type CacheConfig struct {
 	Enabled           bool   `json:"enabled"`

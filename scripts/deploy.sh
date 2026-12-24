@@ -63,13 +63,17 @@ echo "==> 推送镜像 ${IMAGE_NAME} 到 ${HOST}"
 docker save "${IMAGE_NAME}" | gzip | "${SSH[@]}" "$HOST" 'gunzip | docker load'
 
 if [[ "${START:-}" == "1" ]]; then
-  echo "==> 远端启动容器 (PORT=${PORT})"
-  "${SSH[@]}" "$HOST" "cd '${REMOTE_DIR}' && PORT='${PORT}' docker compose up -d --no-build"
+  echo "==> 远端后台启动容器 (PORT=${PORT})"
+  "${SSH[@]}" "$HOST" "cd '${REMOTE_DIR}' && PORT='${PORT}' docker compose up -d --no-build && docker compose ps"
 fi
 
 echo ""
 echo "==> 部署完成 -> ${HOST}:${REMOTE_DIR}"
 if [[ "${START:-}" != "1" ]]; then
-  echo "    远端启动： ssh -p ${SSH_PORT} ${HOST} \"cd ${REMOTE_DIR} && PORT=${PORT} docker compose up -d --no-build\""
+  echo "    后台启动： ssh -p ${SSH_PORT} ${HOST} \"cd ${REMOTE_DIR} && PORT=${PORT} docker compose up -d --no-build\""
 fi
-echo "    查看日志： ssh -p ${SSH_PORT} ${HOST} \"cd ${REMOTE_DIR} && docker compose logs -f\""
+echo "    开机自启： 容器已配 restart: unless-stopped；确保远端 Docker 开机自启即可："
+echo "               ssh -p ${SSH_PORT} ${HOST} \"systemctl enable docker\""
+echo "    查看状态： ssh -p ${SSH_PORT} ${HOST} \"cd ${REMOTE_DIR} && docker compose ps\""
+echo "    查看日志： ssh -p ${SSH_PORT} ${HOST} \"cd ${REMOTE_DIR} && docker compose logs -f --tail=100\"  (Ctrl+C 仅退出查看，不影响后台运行)"
+echo "    停止服务： ssh -p ${SSH_PORT} ${HOST} \"cd ${REMOTE_DIR} && docker compose down\""

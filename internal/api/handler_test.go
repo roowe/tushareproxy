@@ -198,6 +198,81 @@ func TestDataAPISingleflight(t *testing.T) {
 	}
 }
 
+func TestDataAPIUpstreamTimeoutReturnsJSONError(t *testing.T) {
+	done := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-done:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(done)
+		upstream.Close()
+	}()
+
+	cm, err := cache.NewCacheManager(t.TempDir(), 300, "default", time.Minute)
+	if err != nil {
+		t.Fatalf("NewCacheManager failed: %v", err)
+	}
+	defer cm.Close()
+
+	h := NewHandler(cm, upstream.URL, 50*time.Millisecond)
+	req := httptest.NewRequest(
+		http.MethodPost,
+		"/dataapi",
+		bytes.NewBufferString(`{"api_name":"daily","token":"tok","params":{},"_cache":{"namespace":"timeout:test","ttl":60}}`),
+	)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200 error envelope, got %d", rec.Code)
+	}
+	var res TushareAPIResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("expected valid JSON error body on upstream timeout, got %q: %v", rec.Body.String(), err)
+	}
+	if res.Code != http.StatusInternalServerError || res.Msg == "" {
+		t.Fatalf("unexpected error payload: %+v", res)
+	}
+}
+
+func TestDataAPICacheIsolatedByUpstreamURL(t *testing.T) {
+	newUpstream := func(tag string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0,"msg":"","data":{"fields":["src"],"items":[["` + tag + `"]]}}`))
+		}))
+	}
+
+	upA := newUpstream("upstream-A")
+	defer upA.Close()
+	upB := newUpstream("upstream-B")
+	defer upB.Close()
+
+	cm, err := cache.NewCacheManager(t.TempDir(), 300, "default", time.Minute)
+	if err != nil {
+		t.Fatalf("NewCacheManager failed: %v", err)
+	}
+	defer cm.Close()
+
+	payload := `{"api_name":"stock_basic","token":"tok","params":{},"_cache":{"namespace":"shared","ttl":60}}`
+
+	recA := httptest.NewRecorder()
+	NewHandler(cm, upA.URL, 5*time.Second).ServeHTTP(recA, httptest.NewRequest(http.MethodPost, "/dataapi", bytes.NewBufferString(payload)))
+
+	recB := httptest.NewRecorder()
+	NewHandler(cm, upB.URL, 5*time.Second).ServeHTTP(recB, httptest.NewRequest(http.MethodPost, "/dataapi", bytes.NewBufferString(payload)))
+
+	if recB.Header().Get("X-Cache") != cacheStatusMiss {
+		t.Fatalf("expected different upstream to miss cache, got %q", recB.Header().Get("X-Cache"))
+	}
+	if !bytes.Contains(recB.Body.Bytes(), []byte("upstream-B")) {
+		t.Fatalf("expected response from upstream-B, got %s", recB.Body.String())
+	}
+}
+
 func itoa(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)

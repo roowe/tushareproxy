@@ -45,4 +45,12 @@ func TestLoadJSONDefaultsAndValidation(t *testing.T) {
 	if _, _, err := Load("../../proxy.json.example"); err != nil {
 		t.Fatalf("proxy.json.example should be valid: %v", err)
 	}
+
+	// 4. RedactedURL 脱敏凭据和查询参数，不破坏正常 URL
+	if got := (UpstreamConfig{URL: DefaultUpstreamURL}).RedactedURL(); got != DefaultUpstreamURL {
+		t.Fatalf("unexpected clean url: %q", got)
+	}
+	if got := (UpstreamConfig{URL: "https://user:secret@proxy.example.com/dataapi?token=abc"}).RedactedURL(); got != "https://proxy.example.com/dataapi?<redacted>" {
+		t.Fatalf("unexpected redacted url: %q", got)
+	}
 }

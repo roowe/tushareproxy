@@ -51,11 +51,18 @@ tushareproxy -version
 docker compose up -d --build
 ```
 
-查看日志与停止：
+查看状态、日志与停止（`-d` 已在后台运行，`logs -f` 按 `Ctrl+C` 仅退出日志查看，不影响服务）：
 
 ```bash
-docker compose logs -f
+docker compose ps
+docker compose logs -f --tail=100
 docker compose down
+```
+
+开机自启动：[docker-compose.yml](docker-compose.yml) 已配置 `restart: unless-stopped`，在 Linux 宿主机确保 Docker 服务开机自启即可：
+
+```bash
+systemctl enable docker
 ```
 
 自定义宿主机映射端口（例如改为 `8080`）：

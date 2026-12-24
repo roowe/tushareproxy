@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -138,7 +139,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		namespace = preparedRequest.Policy.ResolvedNamespace(h.cacheManager.DefaultNamespace())
-		cacheKey = h.cacheManager.GenerateKey(namespace, preparedRequest.ForwardBody)
+		cacheKey = h.cacheManager.GenerateKey(namespace, []byte(h.upstreamURL), preparedRequest.ForwardBody)
 		cacheStatus = cacheStatusMiss
 
 		if preparedRequest.Policy.NoCache {
@@ -160,8 +161,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.cacheManager != nil && !preparedRequest.Policy.NoCache {
 			res, err := h.fetchWithSingleflight(r.Context(), cacheKey, namespace, preparedRequest)
 			if err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					slog.Warn("等待上游响应时客户端取消", "api_name", preparedRequest.APIName, "error", err)
+				if r.Context().Err() != nil {
+					slog.Warn("等待上游响应时客户端取消", "api_name", preparedRequest.APIName, "error", r.Context().Err())
 					return
 				}
 				slog.Error("转发请求到tushare API失败", "api_name", preparedRequest.APIName, "error", err)
@@ -340,6 +341,10 @@ func (h *Handler) forwardRawRequest(ctx context.Context, body []byte) ([]byte, i
 
 	resp, err := h.httpClient.Do(req)
 	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			urlErr.URL = redactURL(urlErr.URL)
+		}
 		return nil, 0, fmt.Errorf("发送HTTP请求失败: %w", err)
 	}
 	defer resp.Body.Close()
@@ -352,10 +357,25 @@ func (h *Handler) forwardRawRequest(ctx context.Context, body []byte) ([]byte, i
 	if resp.StatusCode != http.StatusOK {
 		slog.Warn("tushare API返回非200状态码",
 			"status_code", resp.StatusCode,
-			"response", string(respBody))
+			"response_size", len(respBody))
 	}
 
 	return respBody, resp.StatusCode, nil
+}
+
+func redactURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "<invalid-url>"
+	}
+	u.User = nil
+	hasQuery := u.RawQuery != ""
+	u.RawQuery = ""
+	u.Fragment = ""
+	if hasQuery {
+		return u.String() + "?<redacted>"
+	}
+	return u.String()
 }
 
 // sendErrorResponse 发送与 tushare 协议兼容的错误响应（HTTP 状态码保持 200）。

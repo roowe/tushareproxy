@@ -58,7 +58,7 @@ func main() {
 		"version", version,
 		"build_time", buildTime,
 		"config_file", resolvedPath,
-		"upstream_url", cfg.Upstream.URL)
+		"upstream_url", cfg.Upstream.RedactedURL())
 
 	var cacheManager *cache.CacheManager
 	if cfg.Cache.Enabled {
