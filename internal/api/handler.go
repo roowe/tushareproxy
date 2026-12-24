@@ -2,19 +2,21 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/roowe/tushareproxy/internal/cache"
-	"github.com/roowe/tushareproxy/pkg/logger"
-
-	"go.uber.org/zap"
+	"golang.org/x/sync/singleflight"
 )
 
-// TushareAPIResult 用于检查API响应状态的简化结构体
+// TushareAPIResult 用于检查 API 响应状态的简化结构体。
 type TushareAPIResult struct {
 	Code int             `json:"code"`
 	Msg  string          `json:"msg"`
@@ -26,7 +28,9 @@ type TushareAPIData struct {
 }
 
 const (
-	TushareAPIURL = "http://api.waditu.com/dataapi"
+	DefaultTushareAPIURL   = "https://api.tushare.pro"
+	DefaultUpstreamTimeout = 30 * time.Second
+	DefaultMaxBodyBytes    = 4 << 20 // 4 MiB
 )
 
 const (
@@ -36,209 +40,327 @@ const (
 	cacheStatusDisabled = "DISABLED"
 )
 
-// 全局缓存管理器
-var cacheManager *cache.CacheManager
-
-// SetCacheManager 设置缓存管理器
-func SetCacheManager(cm *cache.CacheManager) {
-	cacheManager = cm
+type upstreamResult struct {
+	body       []byte
+	statusCode int
+	fromCache  bool
 }
 
-// DataAPIHandler 处理/dataapi请求
-func DataAPIHandler(w http.ResponseWriter, r *http.Request) {
-	startTime := time.Now()
+// Handler 处理 /dataapi 代理和缓存逻辑。
+type Handler struct {
+	cacheManager *cache.CacheManager
+	upstreamURL  string
+	httpClient   *http.Client
+	sfGroup      singleflight.Group
+	maxBodyBytes int64
+}
 
-	// 设置响应头
+// NewHandler 创建带连接池复用和并发去重的代理处理器。
+func NewHandler(
+	cacheManager *cache.CacheManager,
+	upstreamURL string,
+	upstreamTimeout time.Duration,
+) *Handler {
+	upstreamURL = strings.TrimSpace(upstreamURL)
+	if upstreamURL == "" {
+		upstreamURL = DefaultTushareAPIURL
+	}
+	if upstreamTimeout <= 0 {
+		upstreamTimeout = DefaultUpstreamTimeout
+	}
+
+	var transport *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = dt.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 32
+	transport.IdleConnTimeout = 90 * time.Second
+
+	return &Handler{
+		cacheManager: cacheManager,
+		upstreamURL:  upstreamURL,
+		httpClient: &http.Client{
+			Timeout:   upstreamTimeout,
+			Transport: transport,
+		},
+		maxBodyBytes: DefaultMaxBodyBytes,
+	}
+}
+
+// ServeHTTP 实现 http.Handler，处理 /dataapi 请求。
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	startTime := time.Now()
 	w.Header().Set("Content-Type", "application/json")
 
-	// 只允许POST方法
 	if r.Method != http.MethodPost {
-		logger.Warn("不支持的HTTP方法", zap.String("method", r.Method))
+		slog.Warn("不支持的HTTP方法", "method", r.Method)
 		sendErrorResponse(w, "只支持POST方法", http.StatusMethodNotAllowed)
 		return
 	}
 
-	// 读取请求体
+	r.Body = http.MaxBytesReader(w, r.Body, h.maxBodyBytes)
 	body, err := io.ReadAll(r.Body)
+	_ = r.Body.Close()
 	if err != nil {
-		logger.Error("读取请求体失败", zap.Error(err))
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			slog.Warn("请求体超过大小限制", "limit_bytes", maxBytesErr.Limit)
+			sendErrorResponse(w, "请求体超过大小限制", http.StatusRequestEntityTooLarge)
+			return
+		}
+		slog.Error("读取请求体失败", "error", err)
 		sendErrorResponse(w, "读取请求体失败", http.StatusBadRequest)
 		return
 	}
-	defer r.Body.Close()
 
 	preparedRequest, err := parseIncomingRequest(body)
 	if err != nil {
-		logger.Warn("解析请求体失败", zap.Error(err))
+		slog.Warn("解析请求体失败", "error", err)
 		sendErrorResponse(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	// 生成缓存键
 	var cacheKey string
 	var namespace string
 	var response []byte
 	var statusCode int
 	var isFromCache bool
-	var cacheStatus = cacheStatusDisabled
+	cacheStatus := cacheStatusDisabled
 
-	if cacheManager != nil {
-		if err := preparedRequest.Policy.Validate(cacheManager.DefaultNamespace(), startTime); err != nil {
-			logger.Warn("缓存策略校验失败", zap.Error(err))
+	if h.cacheManager != nil {
+		if err := preparedRequest.Policy.Validate(h.cacheManager.DefaultNamespace(), startTime); err != nil {
+			slog.Warn("缓存策略校验失败", "error", err)
 			sendErrorResponse(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 
-		namespace = preparedRequest.Policy.ResolvedNamespace(cacheManager.DefaultNamespace())
-		cacheKey = cacheManager.GenerateKey(namespace, preparedRequest.ForwardBody)
+		namespace = preparedRequest.Policy.ResolvedNamespace(h.cacheManager.DefaultNamespace())
+		cacheKey = h.cacheManager.GenerateKey(namespace, preparedRequest.ForwardBody)
 		cacheStatus = cacheStatusMiss
 
 		if preparedRequest.Policy.NoCache {
 			cacheStatus = cacheStatusBypass
-		} else if entry, found := cacheManager.Get(cacheKey); found {
+		} else if entry, found := h.cacheManager.Get(cacheKey); found {
 			response = entry.ResponseBody
 			statusCode = entry.StatusCode
 			isFromCache = true
 			cacheStatus = cacheStatusHit
-			logger.Info("使用缓存响应",
-				zap.String("api_name", preparedRequest.APIName),
-				zap.String("cache_key", cacheKey),
-				zap.String("namespace", namespace),
-				zap.Int("status_code", statusCode))
+			slog.Info("使用缓存响应",
+				"api_name", preparedRequest.APIName,
+				"cache_key", cacheKey,
+				"namespace", namespace,
+				"status_code", statusCode)
 		}
 	}
 
-	// 如果缓存未命中，转发请求
 	if !isFromCache {
-		logger.Info("转发tushare API请求",
-			zap.String("api_name", preparedRequest.APIName),
-			zap.String("namespace", namespace),
-			zap.String("cache_status", cacheStatus),
-			zap.Bool("no_cache", preparedRequest.Policy.NoCache))
-
-		// 直接转发请求到tushare API
-		var err error
-		response, statusCode, err = forwardRawRequestToTushareAPI(preparedRequest.ForwardBody)
-		if err != nil {
-			logger.Error("转发请求到tushare API失败", zap.Error(err))
-			sendErrorResponse(w, "请求tushare API失败", http.StatusInternalServerError)
-			return
-		}
-
-		//logger.Info("tushare API响应", zap.Int("status_code", statusCode), zap.String("response", string(response)))
-
-		// 解析响应，检查是否成功
-		var shouldCache bool
-		if statusCode == http.StatusOK && len(response) > 0 {
-			var result TushareAPIResult
-			if err := json.Unmarshal(response, &result); err == nil {
-				if result.Code == 0 {
-					itemCount := result.itemCount()
-					if itemCount > 0 {
-						shouldCache = true
-						logger.Debug("tushare API响应成功，可以缓存",
-							zap.Int("code", result.Code),
-							zap.Int("item_count", itemCount))
-					} else {
-						logger.Info("tushare API响应成功但无数据，不缓存",
-							zap.Int("code", result.Code),
-							zap.Int("item_count", itemCount))
-					}
-				} else {
-					logger.Warn("tushare API返回错误码，不缓存",
-						zap.Int("code", result.Code),
-						zap.String("msg", result.Msg))
-				}
-			} else {
-				logger.Error("解析tushare API响应失败", zap.Error(err))
-			}
-		}
-
-		// 只有在响应成功且code=0时才缓存
-		if cacheManager != nil && shouldCache && !preparedRequest.Policy.NoCache {
-			cacheExpiresAt, err := resolveCacheExpiration(
-				preparedRequest.Policy,
-				cacheManager.DefaultTTL(),
-				time.Now(),
-			)
+		if h.cacheManager != nil && !preparedRequest.Policy.NoCache {
+			res, err := h.fetchWithSingleflight(r.Context(), cacheKey, namespace, preparedRequest)
 			if err != nil {
-				logger.Error("解析缓存过期时间失败", zap.Error(err))
-			} else if err := cacheManager.Set(
-				cacheKey,
-				namespace,
-				preparedRequest.ForwardBody,
-				response,
-				statusCode,
-				cacheExpiresAt,
-			); err != nil {
-				logger.Error("设置缓存失败", zap.Error(err))
-				// 缓存失败不影响响应
-			} else {
-				logger.Debug("响应已缓存",
-					zap.String("cache_key", cacheKey),
-					zap.String("namespace", namespace),
-					zap.Int64("expires_at", cacheExpiresAt.Unix()))
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					slog.Warn("等待上游响应时客户端取消", "api_name", preparedRequest.APIName, "error", err)
+					return
+				}
+				slog.Error("转发请求到tushare API失败", "api_name", preparedRequest.APIName, "error", err)
+				sendErrorResponse(w, "请求tushare API失败", http.StatusInternalServerError)
+				return
+			}
+			response = res.body
+			statusCode = res.statusCode
+			if res.fromCache {
+				isFromCache = true
+				cacheStatus = cacheStatusHit
+			}
+		} else {
+			slog.Info("转发tushare API请求",
+				"api_name", preparedRequest.APIName,
+				"namespace", namespace,
+				"cache_status", cacheStatus,
+				"no_cache", preparedRequest.Policy.NoCache)
+
+			response, statusCode, err = h.forwardRawRequest(r.Context(), preparedRequest.ForwardBody)
+			if err != nil {
+				if r.Context().Err() != nil {
+					slog.Warn("上游请求因客户端取消而中止", "api_name", preparedRequest.APIName, "error", err)
+					return
+				}
+				slog.Error("转发请求到tushare API失败", "api_name", preparedRequest.APIName, "error", err)
+				sendErrorResponse(w, "请求tushare API失败", http.StatusInternalServerError)
+				return
 			}
 		}
 	}
 
-	// 使用tushare返回的状态码
+	w.Header().Set("X-Cache", cacheStatus)
 	w.WriteHeader(statusCode)
 	if _, err := w.Write(response); err != nil {
-		logger.Error("写入响应失败", zap.Error(err))
+		slog.Error("写入响应失败", "error", err)
 	}
 
-	logger.Info("请求处理完成",
-		zap.Duration("duration", time.Since(startTime)),
-		zap.Bool("from_cache", isFromCache),
-		zap.String("cache_status", cacheStatus),
-		zap.String("namespace", namespace),
-		zap.String("cache_key", cacheKey),
-		zap.String("api_name", preparedRequest.APIName))
+	slog.Info("请求处理完成",
+		"duration", time.Since(startTime).String(),
+		"from_cache", isFromCache,
+		"cache_status", cacheStatus,
+		"namespace", namespace,
+		"cache_key", cacheKey,
+		"api_name", preparedRequest.APIName)
 }
 
-// forwardRawRequestToTushareAPI 直接转发原始请求到tushare API
-func forwardRawRequestToTushareAPI(body []byte) ([]byte, int, error) {
-	// 创建HTTP请求
-	req, err := http.NewRequest("POST", TushareAPIURL, bytes.NewBuffer(body))
+func (h *Handler) fetchWithSingleflight(
+	ctx context.Context,
+	cacheKey string,
+	namespace string,
+	preparedRequest *PreparedRequest,
+) (upstreamResult, error) {
+	ch := h.sfGroup.DoChan(cacheKey, func() (any, error) {
+		// 并发进入时二次查缓存，避免前一个 leader 刚写入完毕后重复回源
+		if entry, found := h.cacheManager.Get(cacheKey); found {
+			return upstreamResult{
+				body:       entry.ResponseBody,
+				statusCode: entry.StatusCode,
+				fromCache:  true,
+			}, nil
+		}
+
+		slog.Info("转发tushare API请求",
+			"api_name", preparedRequest.APIName,
+			"namespace", namespace,
+			"cache_status", cacheStatusMiss,
+			"no_cache", false)
+
+		// 共享回源不绑定单个调用方的 ctx，避免一个客户端断开拖垮其他等待者；超时由 httpClient.Timeout 兜底
+		respBody, statusCode, err := h.forwardRawRequest(context.Background(), preparedRequest.ForwardBody)
+		if err != nil {
+			return nil, err
+		}
+
+		h.maybeStoreCache(cacheKey, namespace, preparedRequest, respBody, statusCode)
+
+		return upstreamResult{
+			body:       respBody,
+			statusCode: statusCode,
+		}, nil
+	})
+
+	select {
+	case <-ctx.Done():
+		return upstreamResult{}, ctx.Err()
+	case sfRes := <-ch:
+		if sfRes.Err != nil {
+			return upstreamResult{}, sfRes.Err
+		}
+		return sfRes.Val.(upstreamResult), nil
+	}
+}
+
+func (h *Handler) maybeStoreCache(
+	cacheKey string,
+	namespace string,
+	preparedRequest *PreparedRequest,
+	response []byte,
+	statusCode int,
+) {
+	if !shouldCacheResponse(statusCode, response) {
+		return
+	}
+
+	now := time.Now()
+	cacheExpiresAt, err := resolveCacheExpiration(
+		preparedRequest.Policy,
+		h.cacheManager.DefaultTTL(),
+		now,
+	)
+	if err != nil {
+		slog.Error("解析缓存过期时间失败", "cache_key", cacheKey, "error", err)
+		return
+	}
+
+	if !cacheExpiresAt.After(now) {
+		slog.Info("上游响应返回时已超过缓存过期时间，跳过写入",
+			"cache_key", cacheKey,
+			"namespace", namespace,
+			"expires_at", cacheExpiresAt.Unix())
+		return
+	}
+
+	if err := h.cacheManager.Set(
+		cacheKey,
+		namespace,
+		response,
+		statusCode,
+		cacheExpiresAt,
+	); err != nil {
+		slog.Error("设置缓存失败", "cache_key", cacheKey, "error", err)
+		return
+	}
+
+	slog.Debug("响应已缓存",
+		"cache_key", cacheKey,
+		"namespace", namespace,
+		"expires_at", cacheExpiresAt.Unix())
+}
+
+func shouldCacheResponse(statusCode int, response []byte) bool {
+	if statusCode != http.StatusOK || len(response) == 0 {
+		return false
+	}
+
+	var result TushareAPIResult
+	if err := json.Unmarshal(response, &result); err != nil {
+		slog.Error("解析tushare API响应失败", "error", err)
+		return false
+	}
+
+	if result.Code != 0 {
+		slog.Warn("tushare API返回错误码，不缓存", "code", result.Code, "msg", result.Msg)
+		return false
+	}
+
+	itemCount := result.itemCount()
+	if itemCount == 0 {
+		slog.Info("tushare API响应成功但无数据，不缓存", "code", result.Code, "item_count", itemCount)
+		return false
+	}
+
+	slog.Debug("tushare API响应成功，可以缓存", "code", result.Code, "item_count", itemCount)
+	return true
+}
+
+func (h *Handler) forwardRawRequest(ctx context.Context, body []byte) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.upstreamURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, 0, fmt.Errorf("创建HTTP请求失败: %w", err)
 	}
 
-	// 设置请求头
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "tushareproxy/1.0")
 
-	// 发送请求
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-	}
-
-	resp, err := client.Do(req)
+	resp, err := h.httpClient.Do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("发送HTTP请求失败: %w", err)
 	}
 	defer resp.Body.Close()
 
-	// 读取响应
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("读取响应失败: %w", err)
 	}
 
-	// 记录非200状态码
 	if resp.StatusCode != http.StatusOK {
-		logger.Warn("tushare API返回非200状态码",
-			zap.Int("status_code", resp.StatusCode),
-			zap.String("response", string(respBody)))
+		slog.Warn("tushare API返回非200状态码",
+			"status_code", resp.StatusCode,
+			"response", string(respBody))
 	}
 
 	return respBody, resp.StatusCode, nil
 }
 
-// sendErrorResponse 发送错误响应
+// sendErrorResponse 发送与 tushare 协议兼容的错误响应（HTTP 状态码保持 200）。
 func sendErrorResponse(w http.ResponseWriter, message string, statusCode int) {
-	w.WriteHeader(http.StatusOK) // 状态码固定为200
+	w.WriteHeader(http.StatusOK)
 
 	errorResp := TushareAPIResult{
 		Code: statusCode,
@@ -246,7 +368,7 @@ func sendErrorResponse(w http.ResponseWriter, message string, statusCode int) {
 	}
 
 	response, _ := json.Marshal(errorResp)
-	w.Write(response)
+	_, _ = w.Write(response)
 }
 
 func (r TushareAPIResult) itemCount() int {

@@ -3,48 +3,63 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/roowe/tushareproxy/internal/api"
 	"github.com/roowe/tushareproxy/internal/cache"
 	"github.com/roowe/tushareproxy/internal/config"
 	"github.com/roowe/tushareproxy/internal/server"
-
-	"os"
-	"os/signal"
-	"syscall"
-
 	"github.com/roowe/tushareproxy/pkg/logger"
+)
 
-	"go.uber.org/zap"
+var (
+	version   = "dev"
+	buildTime = "unknown"
 )
 
 func main() {
-	// 初始化日志
-	err := logger.InitDefaultLogger()
+	showVersion := flag.Bool("version", false, "显示版本信息")
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("tushareproxy %s (built %s)\n", version, buildTime)
+		return
+	}
+
+	// 启动阶段先用默认控制台日志
+	if err := logger.Init(logger.DefaultConfig()); err != nil {
+		fmt.Fprintf(os.Stderr, "初始化默认日志失败: %v\n", err)
+		os.Exit(1)
+	}
+	defer func() {
+		_ = logger.Close()
+	}()
+
+	configPath := flag.Arg(0)
+	cfg, resolvedPath, err := config.Load(configPath)
 	if err != nil {
-		panic(err)
+		slog.Error("加载配置文件失败", "error", err)
+		os.Exit(1)
 	}
 
-	// 读取配置文件
-	configPath := ""
-	if len(os.Args) > 1 {
-		configPath = os.Args[1]
+	if err := logger.Init(cfg.Log); err != nil {
+		slog.Error("初始化日志系统失败", "error", err)
+		os.Exit(1)
 	}
 
-	if err := config.InitConfigFromPath(configPath); err != nil {
-		logger.Fatal("读取配置文件失败", zap.Error(err))
-	}
-	cfg := config.GetConfig()
-	logger.Debug("配置加载成功", zap.Any("config", cfg))
-	err = logger.InitLogger(&cfg.Log)
-	if err != nil {
-		panic(err)
-	}
-	logger.Debug("config and logger init success")
+	slog.Info("配置与日志初始化成功",
+		"version", version,
+		"build_time", buildTime,
+		"config_file", resolvedPath,
+		"upstream_url", cfg.Upstream.URL)
 
-	// 初始化缓存
 	var cacheManager *cache.CacheManager
 	if cfg.Cache.Enabled {
 		cacheManager, err = cache.NewCacheManager(
@@ -54,81 +69,67 @@ func main() {
 			time.Duration(cfg.Cache.GCIntervalSeconds)*time.Second,
 		)
 		if err != nil {
-			logger.Fatal("初始化缓存失败", zap.Error(err))
+			slog.Error("初始化缓存失败", "error", err)
+			os.Exit(1)
 		}
-		// 设置全局缓存管理器
-		api.SetCacheManager(cacheManager)
-		// 启动垃圾回收例程
 		cacheManager.StartGCRoutine()
-		logger.Info("缓存系统初始化成功")
 	} else {
-		logger.Info("缓存功能已禁用")
+		slog.Info("缓存功能已禁用")
 	}
 
-	// 创建HTTP服务器
-	httpServer := server.NewHTTPServer(&cfg.Server)
+	dataAPIHandler := api.NewHandler(
+		cacheManager,
+		cfg.Upstream.URL,
+		time.Duration(cfg.Upstream.Timeout)*time.Second,
+	)
+	httpServer := server.NewHTTPServer(&cfg.Server, dataAPIHandler)
 
-	// 设置优雅关闭
-	setupGracefulShutdown(httpServer, cacheManager)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
-	// 启动HTTP服务器
-	logger.Info("正在启动HTTP服务器...")
-	if err := httpServer.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		logger.Fatal("HTTP服务器启动失败", zap.Error(err))
-	}
-}
-
-// 设置优雅关闭
-func setupGracefulShutdown(httpServer *server.HTTPServer, cacheManager *cache.CacheManager) {
-	// 创建信号通道
-	sigChan := make(chan os.Signal, 1)
-
-	// 监听系统信号
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
-	// 在后台处理信号
+	errCh := make(chan error, 1)
 	go func() {
-		sig := <-sigChan
-		logger.Info("收到关闭信号，开始优雅关闭", zap.String("signal", sig.String()))
-
-		// 执行优雅关闭流程
-		gracefulShutdown(httpServer, cacheManager)
-
-		// 退出程序
-		os.Exit(0)
+		if err := httpServer.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
 	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			slog.Error("HTTP服务器运行失败", "error", err)
+			if cacheManager != nil {
+				_ = cacheManager.Close()
+			}
+			_ = logger.Close()
+			os.Exit(1)
+		}
+	case <-ctx.Done():
+		slog.Info("收到关闭信号，开始优雅关闭")
+		gracefulShutdown(httpServer, cacheManager)
+	}
 }
 
-// 优雅关闭流程
 func gracefulShutdown(httpServer *server.HTTPServer, cacheManager *cache.CacheManager) {
-	logger.Info("开始优雅关闭流程")
-
-	// 创建关闭上下文，给服务器30秒时间优雅关闭
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// 停止HTTP服务器
 	if httpServer != nil {
-		logger.Info("正在停止HTTP服务器")
-		if err := httpServer.Stop(ctx); err != nil {
-			logger.Error("停止HTTP服务器失败", zap.Error(err))
+		if err := httpServer.Stop(shutdownCtx); err != nil {
+			slog.Error("停止HTTP服务器失败", "error", err)
 		} else {
-			logger.Info("HTTP服务器已停止")
+			slog.Info("HTTP服务器已停止")
 		}
 	}
 
-	// 关闭缓存
 	if cacheManager != nil {
-		logger.Info("正在关闭缓存系统")
 		if err := cacheManager.Close(); err != nil {
-			logger.Error("关闭缓存失败", zap.Error(err))
+			slog.Error("关闭缓存失败", "error", err)
 		} else {
-			logger.Info("缓存系统已关闭")
+			slog.Info("缓存系统已关闭")
 		}
 	}
 
-	// 同步日志
-	logger.Sync()
-
-	logger.Info("优雅关闭流程完成")
+	slog.Info("优雅关闭流程完成")
 }

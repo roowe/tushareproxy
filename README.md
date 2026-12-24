@@ -10,11 +10,13 @@
 
 ## 核心能力
 
-- 代理 `tushare.pro` 的 `/dataapi`
-- 基于 BadgerDB 做本地缓存
+- 代理 `tushare.pro` 的 `/dataapi`，默认通过 HTTPS 请求 `https://api.tushare.pro`（可在配置中自定义上游地址与超时）
+- 基于 `bbolt` + `gzip` 做本地持久化缓存，仅落盘响应数据，不落盘请求体与明文 `token`
 - 缓存键为 `namespace + 规范化请求体`
 - 支持请求级 `_cache`：`namespace`、`ttl`、`expires_at`、`no_cache`
-- 只有当 tushare 返回 `code=0` 时才写缓存
+- 并发相同缓存未命中请求自动合并回源（`singleflight`），减少对 Tushare 频控的消耗
+- 响应附带 `X-Cache` 头（`HIT` / `MISS` / `BYPASS` / `DISABLED`），方便排查命中情况
+- 只有当 tushare 返回 `code=0` 且有数据时才写缓存
 
 ## 快速开始
 
@@ -28,8 +30,47 @@ go install github.com/roowe/tushareproxy@latest
 
 ```bash
 mkdir tushareproxy && cd tushareproxy
-cp proxy.toml.example proxy.toml
+cp proxy.json.example proxy.json
 ~/go/bin/tushareproxy
+```
+
+也可显式指定配置文件或查看版本：
+
+```bash
+tushareproxy ./proxy.json
+tushareproxy -version
+```
+
+> 提示：`proxy.json.example` 默认监听 `0.0.0.0:1155`。若部署在公网服务器且仅限本机访问，建议改为 `127.0.0.1` 或通过防火墙限制端口访问。
+
+## Docker 部署
+
+直接暴露端口（默认 `1155`），无需配置 Nginx 代理：
+
+```bash
+docker compose up -d --build
+```
+
+查看日志与停止：
+
+```bash
+docker compose logs -f
+docker compose down
+```
+
+自定义宿主机映射端口（例如改为 `8080`）：
+
+```bash
+PORT=8080 docker compose up -d
+```
+
+默认使用镜像内置配置（日志输出到 `stdout`，数据持久化在宿主机 `./data`）。如需自定义配置，先执行 `cp proxy.json.example proxy.json` 修改后，再取消 [docker-compose.yml](docker-compose.yml) 中 `./proxy.json:/app/proxy.json:ro` 的注释并重启。
+
+一键构建并推送镜像到远端主机部署：
+
+```bash
+START=1 ./scripts/deploy.sh user@host        # 默认 linux/amd64
+START=1 ./scripts/deploy.sh user@host arm64  # linux/arm64
 ```
 
 ## Python 客户端
@@ -96,7 +137,7 @@ SPECIAL_REFRESH_HOURS = {
 
 ## `_cache` 协议
 
-如果你不是用 [example/tushare_api.py](example/tushare_api.py)，而是直接调 `myproxy` 的 HTTP 接口，可以手动传顶层 `_cache`：
+如果你不是用 [example/tushare_api.py](example/tushare_api.py)，而是直接调 `tushareproxy` 的 HTTP 接口，可以手动传顶层 `_cache`：
 
 ```python
 payload = {
@@ -138,4 +179,4 @@ payload = {
 
 ## 许可证
 
-MIT，见 `LICENSE`。
+MITNC-1.0（`LicenseRef-MITNC-1.0`），见 [LICENSE](LICENSE)。

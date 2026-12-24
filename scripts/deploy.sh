@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 #
-# 部署脚本：先本地打包（调用 release.sh），再把发布包传到指定主机并解压安装。
-# 目标环境 Ubuntu 24。默认不覆盖远端已存在的 proxy.toml，也不自动启动。
+# Docker 部署脚本：本地构建目标架构镜像，通过 SSH 传输到远端主机并用 docker compose 启动。
+# 端口直接暴露，不经过 Nginx 代理。
 #
 # 用法：
-#   ./scripts/deploy.sh user@host
-#   ./scripts/deploy.sh user@host arm64
+#   ./scripts/deploy.sh user@host              # 默认 linux/amd64
+#   ./scripts/deploy.sh user@host arm64        # linux/arm64
 #
 # 可用环境变量：
-#   REMOTE_DIR   远端安装目录（默认 ~/tushareproxy）
+#   REMOTE_DIR   远端部署目录（默认 ~/tushareproxy）
 #   SSH_PORT     ssh 端口（默认 22）
-#   START=1      部署完成后自动执行远端 start.sh
-#   SKIP_BUILD=1 跳过本地打包，直接用 release/ 里已有的包
+#   PORT         远端宿主机暴露端口（默认 1155）
+#   START=1      部署完成后自动执行远端 docker compose up -d --no-build
+#   SKIP_BUILD=1 跳过本地构建，直接推送本地已有 tushareproxy:latest 镜像
 #
 set -euo pipefail
 
@@ -26,81 +27,49 @@ fi
 
 REMOTE_DIR="${REMOTE_DIR:-tushareproxy}"   # 相对 => 远端 HOME 下；也可写绝对路径
 SSH_PORT="${SSH_PORT:-22}"
+PORT="${PORT:-1155}"
+IMAGE_NAME="tushareproxy:latest"
 
 # --- 定位项目根目录 ---
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
 
-APP_NAME="tushareproxy"
 VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
-PKG_NAME="${APP_NAME}-${VERSION}-linux-${ARCH}"
-TARBALL="${ROOT_DIR}/release/${PKG_NAME}.tar.gz"
+BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-# --- 本地打包 ---
+# --- 本地构建 Docker 镜像 ---
 if [[ "${SKIP_BUILD:-}" != "1" ]]; then
-  echo "==> 本地打包"
-  "$SCRIPT_DIR/release.sh" "$ARCH"
+  echo "==> 本地构建镜像 ${IMAGE_NAME} (linux/${ARCH}, version=${VERSION})"
+  docker buildx build \
+    --platform "linux/${ARCH}" \
+    --build-arg "VERSION=${VERSION}" \
+    --build-arg "BUILD_TIME=${BUILD_TIME}" \
+    -t "${IMAGE_NAME}" \
+    --load \
+    .
 fi
 
-if [[ ! -f "$TARBALL" ]]; then
-  echo "找不到发布包: $TARBALL"
-  echo "请先运行 ./scripts/release.sh $ARCH，或去掉 SKIP_BUILD。"
-  exit 1
+SSH=(ssh -p "${SSH_PORT}")
+SCP=(scp -P "${SSH_PORT}")
+
+echo "==> 初始化远端目录 ${HOST}:${REMOTE_DIR}"
+"${SSH[@]}" "$HOST" "mkdir -p '${REMOTE_DIR}' '${REMOTE_DIR}/data' '${REMOTE_DIR}/logs'"
+
+echo "==> 上传 docker-compose.yml 与 proxy.json.example"
+"${SCP[@]}" "${ROOT_DIR}/docker-compose.yml" "${ROOT_DIR}/proxy.json.example" "${HOST}:${REMOTE_DIR}/"
+
+echo "==> 推送镜像 ${IMAGE_NAME} 到 ${HOST}"
+docker save "${IMAGE_NAME}" | gzip | "${SSH[@]}" "$HOST" 'gunzip | docker load'
+
+if [[ "${START:-}" == "1" ]]; then
+  echo "==> 远端启动容器 (PORT=${PORT})"
+  "${SSH[@]}" "$HOST" "cd '${REMOTE_DIR}' && PORT='${PORT}' docker compose up -d --no-build"
 fi
-
-SSH="ssh -p ${SSH_PORT}"
-SCP="scp -P ${SSH_PORT}"
-
-echo "==> 上传到 ${HOST}:/tmp/${PKG_NAME}.tar.gz"
-$SCP "$TARBALL" "${HOST}:/tmp/${PKG_NAME}.tar.gz"
-
-echo "==> 在远端解压安装到 ${REMOTE_DIR}"
-$SSH "$HOST" \
-  APP_NAME="$APP_NAME" \
-  PKG_NAME="$PKG_NAME" \
-  REMOTE_DIR="$REMOTE_DIR" \
-  START="${START:-}" \
-  'bash -s' <<'REMOTE'
-set -euo pipefail
-
-TMP="/tmp/${PKG_NAME}"
-rm -rf "$TMP"
-mkdir -p "$TMP"
-tar -xzf "/tmp/${PKG_NAME}.tar.gz" -C /tmp
-
-mkdir -p "$REMOTE_DIR" "$REMOTE_DIR/data" "$REMOTE_DIR/logs"
-
-# 二进制与脚本：直接覆盖
-install -m 0755 "$TMP/$APP_NAME" "$REMOTE_DIR/$APP_NAME"
-install -m 0755 "$TMP/start.sh" "$REMOTE_DIR/start.sh"
-cp "$TMP/README.md" "$REMOTE_DIR/README.md" 2>/dev/null || true
-
-# 配置：已存在则保留旧的，新配置写为 proxy.toml.new
-if [[ -f "$REMOTE_DIR/proxy.toml" ]]; then
-  echo "    已存在 proxy.toml，保留旧配置，新配置写为 proxy.toml.new"
-  cp "$TMP/proxy.toml" "$REMOTE_DIR/proxy.toml.new"
-else
-  cp "$TMP/proxy.toml" "$REMOTE_DIR/proxy.toml"
-fi
-
-rm -rf "$TMP" "/tmp/${PKG_NAME}.tar.gz"
-
-echo "    已部署到 $(cd "$REMOTE_DIR" && pwd)"
-
-if [[ "$START" == "1" ]]; then
-  echo "==> 远端启动"
-  # 若已在运行则先停
-  if [[ -f "$REMOTE_DIR/$APP_NAME.pid" ]] && kill -0 "$(cat "$REMOTE_DIR/$APP_NAME.pid")" 2>/dev/null; then
-    kill "$(cat "$REMOTE_DIR/$APP_NAME.pid")"
-    sleep 1
-  fi
-  ( cd "$REMOTE_DIR" && ./start.sh )
-fi
-REMOTE
 
 echo ""
 echo "==> 部署完成 -> ${HOST}:${REMOTE_DIR}"
 if [[ "${START:-}" != "1" ]]; then
-  echo "    远端启动： ssh ${HOST} 'cd ${REMOTE_DIR} && ./start.sh'"
+  echo "    远端启动： ssh -p ${SSH_PORT} ${HOST} \"cd ${REMOTE_DIR} && PORT=${PORT} docker compose up -d --no-build\""
 fi
+echo "    查看日志： ssh -p ${SSH_PORT} ${HOST} \"cd ${REMOTE_DIR} && docker compose logs -f\""

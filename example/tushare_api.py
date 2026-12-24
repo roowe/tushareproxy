@@ -8,7 +8,6 @@ Created on 2017/07/01
 """
 
 import datetime
-import json
 import os
 from functools import partial
 from typing import Any
@@ -28,7 +27,7 @@ SPECIAL_REFRESH_HOURS: dict[str, int] = {
 
 class DataApi:
     __token = ""
-    # __http_url = 'http://api.waditu.com/dataapi'
+    # __http_url = 'https://api.tushare.pro'
     __http_url = "http://127.0.0.1:1155/dataapi"
 
     def __init__(self, token: str, timeout: int = 30, http_url: str | None = None):
@@ -40,6 +39,7 @@ class DataApi:
         """
         self.__token = token
         self.__timeout = timeout
+        self.__session = requests.Session()
         http_url = (http_url or os.getenv("TUSHARE_DATAAPI_URL") or "").strip()
         if http_url:
             self.__http_url = http_url
@@ -57,32 +57,42 @@ class DataApi:
             "fields": fields,
             "_cache": self._build_cache(api_name),
         }
-        res = requests.post(f"{self.__http_url}", json=req_params, timeout=self.__timeout)
-        if res:
-            result = json.loads(res.text)
-            if result["code"] != 0:
-                raise Exception(result["msg"])
-            data = result["data"]
-            columns = data["fields"]
-            items = data["items"]
-            return pd.DataFrame(items, columns=columns)
-        return pd.DataFrame()
+        res = self.__session.post(
+            self.__http_url,
+            json=req_params,
+            timeout=self.__timeout,
+        )
+        res.raise_for_status()
+        result = res.json()
+        if result["code"] != 0:
+            raise Exception(result["msg"])
+        data = result.get("data")
+        if not data:
+            return pd.DataFrame()
+        columns = data["fields"]
+        items = data["items"]
+        return pd.DataFrame(items, columns=columns)
 
     def __getattr__(self, name: str):
         return partial(self.query, name)
 
     def _build_cache(self, api_name: str) -> dict[str, Any]:
-        now_ts = int(self._now().timestamp())
-        expires_at = int(self._next_refresh_dt(api_name).timestamp())
+        now = self._now()
+        now_ts = int(now.timestamp())
+        expires_at = int(self._next_refresh_dt(api_name, now).timestamp())
         return {
             "namespace": self._qualify_namespace(api_name),
-            "ttl": max(expires_at - now_ts, 0),
+            "ttl": max(expires_at - now_ts, 1),
             "expires_at": expires_at,
             "no_cache": False,
         }
 
-    def _next_refresh_dt(self, api_name: str) -> datetime.datetime:
-        now = self._now()
+    def _next_refresh_dt(
+        self,
+        api_name: str,
+        now: datetime.datetime | None = None,
+    ) -> datetime.datetime:
+        now = now or self._now()
         refresh_hour = SPECIAL_REFRESH_HOURS.get(api_name.lower(), DEFAULT_REFRESH_HOUR)
         candidate_date = now.date()
         while True:

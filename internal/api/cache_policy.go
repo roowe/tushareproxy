@@ -5,12 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"regexp"
 	"strings"
 	"time"
-)
 
-var cacheNamespacePattern = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
+	"github.com/roowe/tushareproxy/internal/cache"
+)
 
 const maxUnixTimestampSeconds int64 = 9999999999
 
@@ -38,7 +37,7 @@ func parseIncomingRequest(body []byte) (*PreparedRequest, error) {
 	decoder := json.NewDecoder(bytes.NewReader(trimmedBody))
 	decoder.UseNumber()
 
-	var payload map[string]interface{}
+	var payload map[string]any
 	if err := decoder.Decode(&payload); err != nil {
 		return nil, fmt.Errorf("请求体必须是合法 JSON 对象: %w", err)
 	}
@@ -80,7 +79,7 @@ func parseIncomingRequest(body []byte) (*PreparedRequest, error) {
 }
 
 func ensureSingleJSONObject(decoder *json.Decoder) error {
-	var extra interface{}
+	var extra any
 	err := decoder.Decode(&extra)
 	if err == io.EOF {
 		return nil
@@ -106,7 +105,7 @@ func (p CachePolicy) ResolvedNamespace(defaultNamespace string) string {
 
 func (p CachePolicy) Validate(defaultNamespace string, now time.Time) error {
 	namespace := p.ResolvedNamespace(defaultNamespace)
-	if !cacheNamespacePattern.MatchString(namespace) {
+	if !cache.IsValidNamespace(namespace) {
 		return fmt.Errorf("namespace 只能包含字母、数字、点、下划线、短横线和冒号")
 	}
 

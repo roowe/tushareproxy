@@ -2,14 +2,15 @@
 
 ## Script
 
-- `tushare_curl_test.sh`: call `myproxy` with fixed `_cache` scenarios
+- `tushare_curl_test.sh`: call `tushareproxy` with fixed `_cache` scenarios
 
 ## Quick start
 
 ```bash
-cd myproxy
+cd tushareproxy
 chmod +x scripts/tushare_curl_test.sh
-TUSHARE_TOKEN=your_token ./scripts/tushare_curl_test.sh all
+# 支持从项目根目录 .env 自动读取 TUSHARE_TOKEN，或直接通过环境变量传入
+./scripts/tushare_curl_test.sh all
 ```
 
 脚本默认请求本地代理：
@@ -18,7 +19,7 @@ TUSHARE_TOKEN=your_token ./scripts/tushare_curl_test.sh all
 http://127.0.0.1:1155/dataapi
 ```
 
-所以运行前请先启动 `myproxy`。
+也可通过 `TUSHARE_DATAAPI_URL` 覆盖地址。运行前请先启动 `tushareproxy`。
 
 ## Design
 
@@ -62,9 +63,9 @@ TUSHARE_TOKEN=your_token ./scripts/tushare_curl_test.sh expires-at expires-at
 
 ## How to observe
 
-脚本本身会打印：
+脚本会打印：
 
 - 请求 payload
-- 响应 body
+- 响应头（含 `X-Cache: HIT|MISS|BYPASS|DISABLED`）与响应 body
 
-缓存是否命中、是否绕过缓存，建议直接看 `myproxy` 服务日志中的 `cache_status`。
+也可配合查看 `tushareproxy` 服务日志中的 `cache_status`。

@@ -2,12 +2,22 @@
 
 set -euo pipefail
 
-API_URL="http://127.0.0.1:1155/dataapi"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+if [[ -z "${TUSHARE_TOKEN:-}" && -f "$ROOT_DIR/.env" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "$ROOT_DIR/.env"
+  set +a
+fi
+
+API_URL="${TUSHARE_DATAAPI_URL:-http://127.0.0.1:1155/dataapi}"
 TOKEN="${TUSHARE_TOKEN:-}"
 EXPIRES_AT_TS="$(( $(date +%s) + 1800 ))"
 
 if [[ -z "$TOKEN" ]]; then
-  echo "Error: TUSHARE_TOKEN is not set."
+  echo "Error: TUSHARE_TOKEN is not set (checked env and .env)."
   echo "Usage example:"
   echo "  TUSHARE_TOKEN=your_token ./scripts/tushare_curl_test.sh all"
   echo "  TUSHARE_TOKEN=your_token ./scripts/tushare_curl_test.sh ttl"
@@ -21,7 +31,8 @@ print_json() {
 usage() {
   cat <<EOF
 Usage:
-  TUSHARE_TOKEN=your_token ./scripts/tushare_curl_test.sh <scenario> [scenario...]
+  ./scripts/tushare_curl_test.sh <scenario> [scenario...]
+  (reads TUSHARE_TOKEN from environment or project .env)
 
 Available scenarios:
   all
@@ -37,7 +48,7 @@ run_request() {
   local response
 
   response="$(
-    curl -sS \
+    curl -sS -i \
       -X POST "$API_URL" \
       -H "Content-Type: application/json" \
       --data-raw "$payload"
@@ -47,8 +58,8 @@ run_request() {
   echo "=== $label ==="
   echo "POST $API_URL"
   echo "Request payload:"
-  print_json "$payload"
-  echo "Response body:"
+  print_json "${payload//"$TOKEN"/***}"
+  echo "Response (headers + body):"
   print_json "$response"
 }
 
@@ -131,8 +142,8 @@ if [[ $# -eq 0 ]]; then
   exit 1
 fi
 
-echo "Running myproxy cache scenario test against $API_URL"
-echo "Use myproxy logs to observe cache_status changes."
+echo "Running tushareproxy cache scenario test against $API_URL"
+echo "Observe X-Cache header in response and tushareproxy logs."
 echo "expires_at timestamp: $EXPIRES_AT_TS"
 
 for scenario in "$@"; do

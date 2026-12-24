@@ -1,270 +1,204 @@
-// package config
 package config
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
-	"sync"
+	"strings"
 
+	"github.com/roowe/tushareproxy/internal/cache"
 	"github.com/roowe/tushareproxy/pkg/logger"
-
-	"github.com/spf13/viper"
-	"go.uber.org/zap"
 )
 
-// 主配置结构体
+const DefaultUpstreamURL = "https://api.tushare.pro"
+
+// Config 主配置结构体。
 type Config struct {
-	Server ServerConfig `mapstructure:"server"`
-	Cache  CacheConfig  `mapstructure:"cache"`
-	Log    LogConfig    `mapstructure:"log"`
+	Server   ServerConfig   `json:"server"`
+	Upstream UpstreamConfig `json:"upstream"`
+	Cache    CacheConfig    `json:"cache"`
+	Log      LogConfig      `json:"log"`
 }
 
-// 服务器配置
+// ServerConfig HTTP 服务配置。
 type ServerConfig struct {
-	Host         string `mapstructure:"host"`
-	Port         int    `mapstructure:"port"`
-	ReadTimeout  int    `mapstructure:"read_timeout"`
-	WriteTimeout int    `mapstructure:"write_timeout"`
+	Host         string `json:"host"`
+	Port         int    `json:"port"`
+	ReadTimeout  int    `json:"read_timeout"`
+	WriteTimeout int    `json:"write_timeout"`
 }
 
-// 缓存配置
+// UpstreamConfig 上游 Tushare 接口配置。
+type UpstreamConfig struct {
+	URL     string `json:"url"`
+	Timeout int    `json:"timeout"`
+}
+
+// CacheConfig 缓存配置。
 type CacheConfig struct {
-	Enabled           bool   `mapstructure:"enabled"`
-	DBPath            string `mapstructure:"db_path"`
-	DefaultTTLSeconds int    `mapstructure:"default_ttl_seconds"`
-	DefaultNamespace  string `mapstructure:"default_namespace"`
-	GCIntervalSeconds int    `mapstructure:"gc_interval_seconds"`
+	Enabled           bool   `json:"enabled"`
+	DBPath            string `json:"db_path"`
+	DefaultTTLSeconds int    `json:"default_ttl_seconds"`
+	DefaultNamespace  string `json:"default_namespace"`
+	GCIntervalSeconds int    `json:"gc_interval_seconds"`
 }
 
-// 日志配置 - 直接使用 logger 包中的 Config 类型
+// LogConfig 日志配置。
 type LogConfig = logger.Config
 
-// 全局变量
-var (
-	globalConfig      *Config
-	configMutex       sync.RWMutex
-	watchers          []ConfigWatcher
-	watcherMutex      sync.RWMutex
-	currentConfigPath string // 记住当前使用的配置文件路径
-)
-
-// 配置观察者接口
-type ConfigWatcher interface {
-	OnConfigChanged(*Config)
+// DefaultConfig 返回带完整默认值的配置。
+func DefaultConfig() Config {
+	return Config{
+		Server: ServerConfig{
+			Host:         "0.0.0.0",
+			Port:         1155,
+			ReadTimeout:  30,
+			WriteTimeout: 45,
+		},
+		Upstream: UpstreamConfig{
+			URL:     DefaultUpstreamURL,
+			Timeout: 30,
+		},
+		Cache: CacheConfig{
+			Enabled:           true,
+			DBPath:            "./data/cache",
+			DefaultTTLSeconds: 100 * 24 * 60 * 60,
+			DefaultNamespace:  "default",
+			GCIntervalSeconds: 300,
+		},
+		Log: logger.DefaultConfig(),
+	}
 }
 
-// 设置默认值
-func setDefaultValues(v *viper.Viper) {
-	// 服务器默认值
-	v.SetDefault("server.host", "0.0.0.0")
-	v.SetDefault("server.port", 1155)
-	v.SetDefault("server.read_timeout", 30)
-	v.SetDefault("server.write_timeout", 30)
+// Load 从指定路径或默认搜索路径（./proxy.json, ./config/proxy.json）加载 JSON 配置。
+func Load(configPath string) (*Config, string, error) {
+	resolvedPath, err := resolveConfigPath(configPath)
+	if err != nil {
+		return nil, "", err
+	}
 
-	// 缓存默认值
-	v.SetDefault("cache.enabled", true)
-	v.SetDefault("cache.db_path", "./data/cache")
-	v.SetDefault("cache.default_ttl_seconds", 100*24*60*60)
-	v.SetDefault("cache.default_namespace", "default")
-	v.SetDefault("cache.gc_interval_seconds", 300)
+	data, err := os.ReadFile(resolvedPath)
+	if err != nil {
+		return nil, "", fmt.Errorf("读取配置文件 %s 失败: %w", resolvedPath, err)
+	}
 
-	// 日志默认值 - 直接使用 logger 包的默认配置
-	logCfg := logger.DefaultConfig()
-	v.SetDefault("log", logCfg)
+	cfg := DefaultConfig()
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, "", fmt.Errorf("解析配置文件 %s 失败: %w", resolvedPath, err)
+	}
+
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, "", fmt.Errorf("配置文件 %s 只能包含一个 JSON 对象", resolvedPath)
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return nil, "", fmt.Errorf("配置验证失败: %w", err)
+	}
+
+	return &cfg, resolvedPath, nil
 }
 
-// 验证配置
-func validateConfig(config *Config) error {
-	logger.Debug("validateConfig", zap.Any("config", config))
+func resolveConfigPath(configPath string) (string, error) {
+	configPath = strings.TrimSpace(configPath)
+	if configPath != "" {
+		if _, err := os.Stat(configPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("指定的配置文件不存在: %s", configPath)
+			}
+			return "", fmt.Errorf("检查配置文件 %s 失败: %w", configPath, err)
+		}
+		return configPath, nil
+	}
 
-	// 验证服务器配置
-	if config.Server.Host == "" {
+	candidates := []string{"./proxy.json", "./config/proxy.json"}
+	for _, path := range candidates {
+		if _, err := os.Stat(path); err == nil {
+			return path, nil
+		}
+	}
+
+	return "", fmt.Errorf("未找到配置文件 proxy.json，搜索路径: ./, ./config/")
+}
+
+// Validate 校验配置合法性。
+func (c *Config) Validate() error {
+	c.Server.Host = strings.TrimSpace(c.Server.Host)
+	if c.Server.Host == "" {
 		return fmt.Errorf("服务器主机地址不能为空")
 	}
-	if config.Server.Port < 1 || config.Server.Port > 65535 {
-		return fmt.Errorf("无效的服务器端口: %d (端口范围: 1-65535)", config.Server.Port)
+	if c.Server.Port < 1 || c.Server.Port > 65535 {
+		return fmt.Errorf("无效的服务器端口: %d (端口范围: 1-65535)", c.Server.Port)
 	}
-	if config.Server.ReadTimeout <= 0 {
+	if c.Server.ReadTimeout <= 0 {
 		return fmt.Errorf("读取超时时间必须大于0")
 	}
-	if config.Server.WriteTimeout <= 0 {
+	if c.Server.WriteTimeout <= 0 {
 		return fmt.Errorf("写入超时时间必须大于0")
 	}
 
-	// 验证缓存配置
-	if config.Cache.Enabled {
-		if config.Cache.DBPath == "" {
+	c.Upstream.URL = strings.TrimSpace(c.Upstream.URL)
+	parsedURL, err := url.Parse(c.Upstream.URL)
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+		return fmt.Errorf("无效的上游地址: %q (必须是合法 http/https URL)", c.Upstream.URL)
+	}
+	if c.Upstream.Timeout <= 0 {
+		return fmt.Errorf("上游请求超时时间必须大于0")
+	}
+
+	if c.Cache.Enabled {
+		c.Cache.DBPath = strings.TrimSpace(c.Cache.DBPath)
+		c.Cache.DefaultNamespace = strings.TrimSpace(c.Cache.DefaultNamespace)
+		if c.Cache.DBPath == "" {
 			return fmt.Errorf("缓存数据库路径不能为空")
 		}
-		if config.Cache.DefaultTTLSeconds <= 0 {
+		if c.Cache.DefaultTTLSeconds <= 0 {
 			return fmt.Errorf("缓存默认 TTL 必须大于 0 秒")
 		}
-		if config.Cache.DefaultNamespace == "" {
+		if c.Cache.DefaultNamespace == "" {
 			return fmt.Errorf("缓存默认 namespace 不能为空")
 		}
-		if config.Cache.GCIntervalSeconds <= 0 {
+		if !cache.IsValidNamespace(c.Cache.DefaultNamespace) {
+			return fmt.Errorf("缓存默认 namespace 格式非法: %q", c.Cache.DefaultNamespace)
+		}
+		if c.Cache.GCIntervalSeconds <= 0 {
 			return fmt.Errorf("缓存 GC 间隔必须大于 0 秒")
 		}
 	}
 
-	// 验证日志配置
-	if config.Log.Level == "" {
-		return fmt.Errorf("日志级别不能为空")
+	if _, err := logger.ParseLevel(c.Log.Level); err != nil {
+		return err
 	}
-	if config.Log.Format == "" {
-		return fmt.Errorf("日志格式不能为空")
+	switch strings.ToLower(strings.TrimSpace(c.Log.Format)) {
+	case "console", "text", "json":
+	default:
+		return fmt.Errorf("无效的日志格式: %q (可选: console, json)", c.Log.Format)
 	}
-	if config.Log.Output == "" {
-		return fmt.Errorf("日志输出不能为空")
-	}
-	if config.Log.MaxSize <= 0 {
-		return fmt.Errorf("无效的日志最大大小: %d", config.Log.MaxSize)
-	}
-	if config.Log.MaxAge <= 0 {
-		return fmt.Errorf("无效的日志最大保留天数: %d", config.Log.MaxAge)
-	}
-	if config.Log.MaxBackups <= 0 {
-		return fmt.Errorf("无效的日志最大备份数: %d", config.Log.MaxBackups)
-	}
-
-	return nil
-}
-
-// 加载配置的核心函数
-func loadConfig(configPath string) (*Config, error) {
-	v := viper.New()
-	logger.Debug("configPath", zap.String("path", configPath))
-	if configPath != "" {
-		// 如果指定了配置文件路径，直接使用
-		v.SetConfigType("toml")
-		v.SetConfigFile(configPath)
-
-		// 检查文件是否存在
-		if _, err := os.Stat(configPath); os.IsNotExist(err) {
-			return nil, fmt.Errorf("指定的配置文件不存在: %s", configPath)
+	output := strings.ToLower(strings.TrimSpace(c.Log.Output))
+	switch output {
+	case "console":
+	case "file", "both":
+		if strings.TrimSpace(c.Log.FilePath) == "" {
+			return fmt.Errorf("日志输出包含 file 时 file_path 不能为空")
 		}
-
-		logger.Debug("使用指定配置文件", zap.String("path", configPath))
-	} else {
-		// 使用约定文件名方式
-		v.SetConfigName("proxy")
-		v.SetConfigType("toml")
-
-		// 设置配置文件搜索路径
-		v.AddConfigPath(".")
-		v.AddConfigPath("./config")
-
-		logger.Debug("搜索配置文件", zap.String("name", "proxy.toml"))
-	}
-	logger.Debug("read config file", zap.String("file", v.ConfigFileUsed()))
-	// 读取配置文件
-	if err := v.ReadInConfig(); err != nil {
-		if configPath != "" {
-			return nil, fmt.Errorf("读取指定配置文件 %s 失败: %w", configPath, err)
-		} else {
-			logger.Error("read config file error", zap.Error(err))
-			return nil, fmt.Errorf("未找到配置文件 proxy.toml，搜索路径: ./, ./config/")
+		if c.Log.MaxSize <= 0 {
+			return fmt.Errorf("无效的日志最大大小: %d", c.Log.MaxSize)
 		}
+		if c.Log.MaxAge <= 0 {
+			return fmt.Errorf("无效的日志最大保留天数: %d", c.Log.MaxAge)
+		}
+		if c.Log.MaxBackups <= 0 {
+			return fmt.Errorf("无效的日志最大备份数: %d", c.Log.MaxBackups)
+		}
+	default:
+		return fmt.Errorf("无效的日志输出方式: %q (可选: console, file, both)", c.Log.Output)
 	}
-	logger.Debug("read config file end")
-
-	// 记录实际使用的配置文件
-	logger.Info("成功加载配置文件", zap.String("file", v.ConfigFileUsed()))
-
-	// 设置默认值
-	setDefaultValues(v)
-
-	// 解析配置到结构体
-	var config Config
-	if err := v.Unmarshal(&config); err != nil {
-		return nil, fmt.Errorf("解析配置文件失败: %w", err)
-	}
-
-	// 验证配置
-	if err := validateConfig(&config); err != nil {
-		return nil, fmt.Errorf("配置验证失败: %w", err)
-	}
-
-	// 保存当前使用的配置文件路径
-	currentConfigPath = configPath
-
-	return &config, nil
-}
-
-// 更新服务器端口配置
-func UpdateServerPort(port int) {
-	configMutex.Lock()
-	defer configMutex.Unlock()
-	if globalConfig != nil {
-		globalConfig.Server.Port = port
-	}
-}
-
-// 获取配置
-func GetConfig() *Config {
-	configMutex.RLock()
-	defer configMutex.RUnlock()
-	return globalConfig
-}
-
-// 重新加载配置
-func ReloadConfig() error {
-	// 重新加载时使用相同的配置文件路径
-	newConfig, err := loadConfig(currentConfigPath)
-	if err != nil {
-		return err
-	}
-
-	configMutex.Lock()
-	globalConfig = newConfig
-	configMutex.Unlock()
-
-	// 通知所有观察者
-	watcherMutex.RLock()
-	for _, watcher := range watchers {
-		go watcher.OnConfigChanged(newConfig)
-	}
-	watcherMutex.RUnlock()
-
-	return nil
-}
-
-// 重新加载指定路径的配置
-func ReloadConfigFromPath(configPath string) error {
-	newConfig, err := loadConfig(configPath)
-	if err != nil {
-		return err
-	}
-
-	configMutex.Lock()
-	globalConfig = newConfig
-	configMutex.Unlock()
-
-	// 通知所有观察者
-	watcherMutex.RLock()
-	for _, watcher := range watchers {
-		go watcher.OnConfigChanged(newConfig)
-	}
-	watcherMutex.RUnlock()
-
-	return nil
-}
-
-// 初始化配置（使用默认约定方式）
-func InitConfig() error {
-	return InitConfigFromPath("")
-}
-
-// 初始化指定路径的配置
-func InitConfigFromPath(configPath string) error {
-	config, err := loadConfig(configPath)
-	if err != nil {
-		return err
-	}
-
-	configMutex.Lock()
-	globalConfig = config
-	configMutex.Unlock()
 
 	return nil
 }

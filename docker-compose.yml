@@ -1,0 +1,24 @@
+services:
+  tushareproxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tushareproxy:latest
+    container_name: tushareproxy
+    restart: unless-stopped
+    stop_grace_period: 35s
+    environment:
+      TZ: Asia/Shanghai
+    ports:
+      # 直接暴露服务端口，不经过 Nginx 代理（可通过环境变量 PORT 修改宿主机端口）
+      - "${PORT:-1155}:1155"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      # 如需自定义配置，先 cp proxy.json.example proxy.json 再取消下一行注释
+      # - ./proxy.json:/app/proxy.json:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

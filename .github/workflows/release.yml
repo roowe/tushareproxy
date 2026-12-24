@@ -56,8 +56,12 @@ jobs:
         run: |
           PACKAGE_BASENAME="tushareproxy_${{ github.ref_name }}_${{ matrix.goos }}_${{ matrix.goarch }}"
           BINARY_NAME="tushareproxy${{ matrix.binary_ext }}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           mkdir -p "dist/${PACKAGE_BASENAME}"
-          go build -trimpath -ldflags="-s -w" -o "dist/${PACKAGE_BASENAME}/${BINARY_NAME}" .
+          go build -trimpath \
+            -ldflags="-s -w -X main.version=${{ github.ref_name }} -X main.buildTime=${BUILD_TIME}" \
+            -o "dist/${PACKAGE_BASENAME}/${BINARY_NAME}" .
+          cp proxy.json.example README.md "dist/${PACKAGE_BASENAME}/"
 
       - name: Package archive
         run: |

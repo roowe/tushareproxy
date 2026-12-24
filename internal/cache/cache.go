@@ -1,54 +1,87 @@
 package cache
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/dgraph-io/badger/v4"
-	"github.com/roowe/tushareproxy/pkg/logger"
-	"go.uber.org/zap"
+	"go.etcd.io/bbolt"
 )
 
-// CacheManager 缓存管理器
+const (
+	entryFormatVersion byte = 1
+	entryHeaderSize         = 1 + 2 + 8 + 8 // version(1) + statusCode(2) + timestamp(8) + expiresAt(8)
+)
+
+var namespacePattern = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
+
+// IsValidNamespace 校验命名空间字符是否合法。
+func IsValidNamespace(namespace string) bool {
+	return namespacePattern.MatchString(namespace)
+}
+
+// CacheManager 基于 bbolt 的本地持久化缓存管理器。
 type CacheManager struct {
-	db               *badger.DB
+	db               *bbolt.DB
+	dbFilePath       string
 	defaultTTL       time.Duration
 	defaultNamespace string
 	gcInterval       time.Duration
+
+	startOnce sync.Once
+	stopOnce  sync.Once
+	stopCh    chan struct{}
+	wg        sync.WaitGroup
 }
 
-// CacheEntry 缓存条目
+// CacheEntry 缓存条目。
 type CacheEntry struct {
-	RequestBody  []byte `json:"request_body"`
-	ResponseBody []byte `json:"response_body"`
-	StatusCode   int    `json:"status_code"`
-	Timestamp    int64  `json:"timestamp"`
-	ExpiresAt    int64  `json:"expires_at,omitempty"`
-	Namespace    string `json:"namespace,omitempty"`
+	ResponseBody []byte
+	StatusCode   int
+	Timestamp    int64
+	ExpiresAt    int64
+	Namespace    string
 }
 
-// NewCacheManager 创建新的缓存管理器
+type expiredKey struct {
+	bucket []byte
+	key    []byte
+}
+
+// NewCacheManager 创建缓存管理器。
+// dbPath 既支持目录路径（如 ./data/cache，自动打开其下 cache.db），也支持直接传 .db 文件路径。
 func NewCacheManager(
 	dbPath string,
 	defaultTTLSeconds int,
 	defaultNamespace string,
 	gcInterval time.Duration,
 ) (*CacheManager, error) {
-	// 配置BadgerDB选项
-	opts := badger.DefaultOptions(dbPath)
-	opts.Logger = nil // 禁用BadgerDB的默认日志输出
-
-	// 打开数据库
-	db, err := badger.Open(opts)
+	dbFilePath, err := resolveDBFilePath(dbPath)
 	if err != nil {
-		return nil, fmt.Errorf("打开BadgerDB失败: %w", err)
+		return nil, err
+	}
+
+	db, err := bbolt.Open(dbFilePath, 0o600, &bbolt.Options{
+		Timeout: 3 * time.Second,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("打开 bbolt 数据库失败: %w", err)
 	}
 
 	defaultTTL := time.Duration(defaultTTLSeconds) * time.Second
+	defaultNamespace = strings.TrimSpace(defaultNamespace)
 	if defaultNamespace == "" {
 		defaultNamespace = "default"
 	}
@@ -56,40 +89,66 @@ func NewCacheManager(
 		gcInterval = 5 * time.Minute
 	}
 
-	logger.Info("缓存管理器初始化成功",
-		zap.String("db_path", dbPath),
-		zap.Int("default_ttl_seconds", defaultTTLSeconds),
-		zap.String("default_namespace", defaultNamespace),
-		zap.Duration("gc_interval", gcInterval))
+	slog.Info("缓存管理器初始化成功",
+		"db_file", dbFilePath,
+		"default_ttl_seconds", defaultTTLSeconds,
+		"default_namespace", defaultNamespace,
+		"gc_interval", gcInterval.String())
 
 	return &CacheManager{
 		db:               db,
+		dbFilePath:       dbFilePath,
 		defaultTTL:       defaultTTL,
 		defaultNamespace: defaultNamespace,
 		gcInterval:       gcInterval,
+		stopCh:           make(chan struct{}),
 	}, nil
 }
 
-// Close 关闭缓存管理器
+func resolveDBFilePath(dbPath string) (string, error) {
+	dbPath = strings.TrimSpace(dbPath)
+	if dbPath == "" {
+		return "", fmt.Errorf("缓存数据库路径不能为空")
+	}
+
+	if strings.HasSuffix(strings.ToLower(dbPath), ".db") {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			return "", fmt.Errorf("创建缓存目录失败: %w", err)
+		}
+		return dbPath, nil
+	}
+
+	if err := os.MkdirAll(dbPath, 0o755); err != nil {
+		return "", fmt.Errorf("创建缓存目录失败: %w", err)
+	}
+	return filepath.Join(dbPath, "cache.db"), nil
+}
+
+// Close 停止后台清理协程并关闭数据库。
 func (cm *CacheManager) Close() error {
+	cm.stopOnce.Do(func() {
+		close(cm.stopCh)
+	})
+	cm.wg.Wait()
+
 	if cm.db != nil {
-		logger.Info("正在关闭缓存数据库")
+		slog.Info("正在关闭缓存数据库", "db_file", cm.dbFilePath)
 		return cm.db.Close()
 	}
 	return nil
 }
 
-// DefaultTTL 返回默认TTL
+// DefaultTTL 返回默认 TTL。
 func (cm *CacheManager) DefaultTTL() time.Duration {
 	return cm.defaultTTL
 }
 
-// DefaultNamespace 返回默认命名空间
+// DefaultNamespace 返回默认命名空间。
 func (cm *CacheManager) DefaultNamespace() string {
 	return cm.defaultNamespace
 }
 
-// ResolveNamespace 解析命名空间
+// ResolveNamespace 解析命名空间。
 func (cm *CacheManager) ResolveNamespace(namespace string) string {
 	namespace = strings.TrimSpace(namespace)
 	if namespace == "" {
@@ -98,160 +157,292 @@ func (cm *CacheManager) ResolveNamespace(namespace string) string {
 	return namespace
 }
 
-// GenerateKey 根据请求体和命名空间生成缓存键
+// GenerateKey 根据命名空间和请求体生成缓存键。
 func (cm *CacheManager) GenerateKey(namespace string, requestBody []byte) string {
 	resolvedNamespace := cm.ResolveNamespace(namespace)
 	hash := sha256.Sum256(requestBody)
 	return fmt.Sprintf("%s:%s", resolvedNamespace, hex.EncodeToString(hash[:]))
 }
 
-// Get 从缓存中获取数据
-func (cm *CacheManager) Get(key string) (*CacheEntry, bool) {
-	var entry *CacheEntry
+func (cm *CacheManager) splitKey(key string) (string, []byte) {
+	if idx := strings.LastIndexByte(key, ':'); idx > 0 && idx < len(key)-1 {
+		return key[:idx], []byte(key[idx+1:])
+	}
+	return cm.defaultNamespace, []byte(key)
+}
 
-	err := cm.db.View(func(txn *badger.Txn) error {
-		item, err := txn.Get([]byte(key))
-		if err != nil {
-			return err
+// Get 从缓存获取未过期数据。
+func (cm *CacheManager) Get(key string) (*CacheEntry, bool) {
+	bucketName, itemKey := cm.splitKey(key)
+	now := time.Now()
+
+	var entry *CacheEntry
+	var needDelete bool
+
+	err := cm.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket([]byte(bucketName))
+		if b == nil {
+			return nil
 		}
 
-		return item.Value(func(val []byte) error {
-			return json.Unmarshal(val, &entry)
-		})
+		raw := b.Get(itemKey)
+		if raw == nil {
+			return nil
+		}
+
+		statusCode, timestamp, expiresAt, ok := decodeEntryHeader(raw)
+		if !ok {
+			needDelete = true
+			return nil
+		}
+
+		if expiresAt <= 0 || !now.Before(time.Unix(expiresAt, 0)) {
+			needDelete = true
+			return nil
+		}
+
+		body, err := gunzipBytes(raw[entryHeaderSize:])
+		if err != nil {
+			needDelete = true
+			return fmt.Errorf("解压缓存数据失败: %w", err)
+		}
+
+		entry = &CacheEntry{
+			ResponseBody: body,
+			StatusCode:   statusCode,
+			Timestamp:    timestamp,
+			ExpiresAt:    expiresAt,
+			Namespace:    bucketName,
+		}
+		return nil
 	})
 
 	if err != nil {
-		if err == badger.ErrKeyNotFound {
-			logger.Debug("缓存未命中", zap.String("key", key))
-		} else {
-			logger.Error("从缓存读取数据失败", zap.Error(err), zap.String("key", key))
-		}
+		slog.Error("读取缓存失败", "key", key, "error", err)
+	}
+
+	if needDelete {
+		slog.Debug("缓存已过期或损坏，清理条目", "key", key)
+		_ = cm.Delete(key)
 		return nil, false
 	}
 
-	expiresAt := entry.resolveExpiresAt(cm.defaultTTL)
-	if expiresAt.IsZero() || !time.Now().Before(expiresAt) {
-		logger.Debug("缓存已过期", zap.String("key", key))
-		cm.Delete(key) // 异步删除过期的条目
+	if entry == nil {
+		slog.Debug("缓存未命中", "key", key)
 		return nil, false
 	}
 
-	logger.Debug("缓存命中", zap.String("key", key))
+	slog.Debug("缓存命中", "key", key)
 	return entry, true
 }
 
-// Set 设置缓存数据
+// Set 写入缓存数据（内部以 gzip 压缩存储，不落盘请求体）。
 func (cm *CacheManager) Set(
 	key string,
 	namespace string,
-	requestBody,
 	responseBody []byte,
 	statusCode int,
 	expiresAt time.Time,
 ) error {
-	ttl := time.Until(expiresAt)
-	if ttl <= 0 {
+	if !expiresAt.After(time.Now()) {
 		return fmt.Errorf("缓存过期时间必须晚于当前时间")
 	}
-
-	entry := &CacheEntry{
-		RequestBody:  requestBody,
-		ResponseBody: responseBody,
-		StatusCode:   statusCode,
-		Timestamp:    time.Now().Unix(),
-		ExpiresAt:    expiresAt.Unix(),
-		Namespace:    cm.ResolveNamespace(namespace),
+	if statusCode < 0 || statusCode > math.MaxUint16 {
+		return fmt.Errorf("非法 HTTP 状态码: %d", statusCode)
 	}
 
-	data, err := json.Marshal(entry)
+	bucketName, itemKey := cm.splitKey(key)
+	if resolved := cm.ResolveNamespace(namespace); resolved != "" && bucketName == cm.defaultNamespace && !strings.Contains(key, ":") {
+		bucketName = resolved
+	}
+
+	encoded, err := encodeEntry(statusCode, time.Now().Unix(), expiresAt.Unix(), responseBody)
 	if err != nil {
-		return fmt.Errorf("序列化缓存条目失败: %w", err)
+		return fmt.Errorf("编码缓存条目失败: %w", err)
 	}
 
-	err = cm.db.Update(func(txn *badger.Txn) error {
-		e := badger.NewEntry([]byte(key), data).WithTTL(ttl)
-		return txn.SetEntry(e)
+	err = cm.db.Update(func(tx *bbolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte(bucketName))
+		if err != nil {
+			return err
+		}
+		return b.Put(itemKey, encoded)
 	})
-
 	if err != nil {
-		logger.Error("设置缓存失败", zap.Error(err), zap.String("key", key))
-		return fmt.Errorf("设置缓存失败: %w", err)
+		slog.Error("写入缓存失败", "key", key, "error", err)
+		return fmt.Errorf("写入缓存失败: %w", err)
 	}
 
-	logger.Debug("缓存设置成功",
-		zap.String("key", key),
-		zap.String("namespace", entry.Namespace),
-		zap.Int64("expires_at", entry.ExpiresAt),
-		zap.Int("status_code", statusCode),
-		zap.Int("response_size", len(responseBody)))
+	slog.Debug("缓存写入成功",
+		"key", key,
+		"namespace", bucketName,
+		"expires_at", expiresAt.Unix(),
+		"status_code", statusCode,
+		"raw_size", len(responseBody),
+		"stored_size", len(encoded))
 
 	return nil
 }
 
-// Delete 删除缓存条目
+// Delete 删除指定缓存条目。
 func (cm *CacheManager) Delete(key string) error {
-	err := cm.db.Update(func(txn *badger.Txn) error {
-		return txn.Delete([]byte(key))
-	})
+	bucketName, itemKey := cm.splitKey(key)
 
-	if err != nil && err != badger.ErrKeyNotFound {
-		logger.Error("删除缓存失败", zap.Error(err), zap.String("key", key))
+	err := cm.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket([]byte(bucketName))
+		if b == nil {
+			return nil
+		}
+		return b.Delete(itemKey)
+	})
+	if err != nil {
+		slog.Error("删除缓存失败", "key", key, "error", err)
 		return fmt.Errorf("删除缓存失败: %w", err)
 	}
-
 	return nil
 }
 
-// GetStats 获取缓存统计信息
-func (cm *CacheManager) GetStats() map[string]interface{} {
-	lsm, vlog := cm.db.Size()
+// RunGC 扫描并清理已过期或损坏的缓存条目。
+func (cm *CacheManager) RunGC() (int, error) {
+	now := time.Now()
+	var expired []expiredKey
 
-	stats := map[string]interface{}{
-		"lsm_size":   lsm,
-		"vlog_size":  vlog,
-		"total_size": lsm + vlog,
+	err := cm.db.View(func(tx *bbolt.Tx) error {
+		return tx.ForEach(func(bucketName []byte, b *bbolt.Bucket) error {
+			return b.ForEach(func(k, v []byte) error {
+				_, _, expiresAt, ok := decodeEntryHeader(v)
+				if !ok || expiresAt <= 0 || !now.Before(time.Unix(expiresAt, 0)) {
+					expired = append(expired, expiredKey{
+						bucket: bytes.Clone(bucketName),
+						key:    bytes.Clone(k),
+					})
+				}
+				return nil
+			})
+		})
+	})
+	if err != nil {
+		slog.Error("扫描过期缓存失败", "error", err)
+		return 0, err
 	}
 
-	return stats
-}
-
-// RunGC 运行垃圾回收
-func (cm *CacheManager) RunGC() error {
-	logger.Info("开始运行缓存垃圾回收")
-	logger.Info("缓存 stats", zap.Any("stats", cm.GetStats()))
-
-	err := cm.db.RunValueLogGC(0.5)
-	if err != nil && err != badger.ErrNoRewrite {
-		logger.Error("垃圾回收失败", zap.Error(err))
-		return err
+	if len(expired) == 0 {
+		slog.Debug("缓存过期扫描完成，无过期条目")
+		return 0, nil
 	}
 
-	logger.Info("缓存垃圾回收完成")
-	logger.Info("缓存 stats", zap.Any("stats", cm.GetStats()))
+	deleted := 0
+	touchedBuckets := make(map[string]struct{})
 
-	return nil
-}
-
-// StartGCRoutine 启动后台垃圾回收例程
-func (cm *CacheManager) StartGCRoutine() {
-	go func() {
-		ticker := time.NewTicker(cm.gcInterval)
-		defer ticker.Stop()
-
-		for range ticker.C {
-			cm.RunGC()
+	err = cm.db.Update(func(tx *bbolt.Tx) error {
+		checkNow := time.Now()
+		for _, item := range expired {
+			b := tx.Bucket(item.bucket)
+			if b == nil {
+				continue
+			}
+			v := b.Get(item.key)
+			if v == nil {
+				continue
+			}
+			// 写事务内复查，避免误删并发刚刚刷新的条目
+			_, _, expiresAt, ok := decodeEntryHeader(v)
+			if ok && expiresAt > 0 && checkNow.Before(time.Unix(expiresAt, 0)) {
+				continue
+			}
+			if err := b.Delete(item.key); err != nil {
+				return err
+			}
+			deleted++
+			touchedBuckets[string(item.bucket)] = struct{}{}
 		}
-	}()
 
-	logger.Info("缓存垃圾回收例程已启动")
+		for bucketName := range touchedBuckets {
+			b := tx.Bucket([]byte(bucketName))
+			if b != nil {
+				if k, _ := b.Cursor().First(); k == nil {
+					if err := tx.DeleteBucket([]byte(bucketName)); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		slog.Error("清理过期缓存失败", "error", err)
+		return deleted, err
+	}
+
+	if deleted > 0 {
+		var fileSize int64
+		if info, statErr := os.Stat(cm.dbFilePath); statErr == nil {
+			fileSize = info.Size()
+		}
+		slog.Info("缓存过期清理完成", "deleted_keys", deleted, "db_size_bytes", fileSize)
+	}
+	return deleted, nil
 }
 
-func (e *CacheEntry) resolveExpiresAt(defaultTTL time.Duration) time.Time {
-	if e.ExpiresAt > 0 {
-		return time.Unix(e.ExpiresAt, 0)
+// StartGCRoutine 启动可优雅停止的后台过期清理协程。
+func (cm *CacheManager) StartGCRoutine() {
+	cm.startOnce.Do(func() {
+		cm.wg.Add(1)
+		go func() {
+			defer cm.wg.Done()
+
+			ticker := time.NewTicker(cm.gcInterval)
+			defer ticker.Stop()
+
+			for {
+				select {
+				case <-ticker.C:
+					_, _ = cm.RunGC()
+				case <-cm.stopCh:
+					return
+				}
+			}
+		}()
+
+		slog.Info("缓存定时清理协程已启动", "gc_interval", cm.gcInterval.String())
+	})
+}
+
+func encodeEntry(statusCode int, timestamp, expiresAt int64, body []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	var header [entryHeaderSize]byte
+	header[0] = entryFormatVersion
+	binary.BigEndian.PutUint16(header[1:3], uint16(statusCode))
+	binary.BigEndian.PutUint64(header[3:11], uint64(timestamp))
+	binary.BigEndian.PutUint64(header[11:19], uint64(expiresAt))
+	buf.Write(header[:])
+
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write(body); err != nil {
+		_ = gz.Close()
+		return nil, err
 	}
-	if e.Timestamp > 0 {
-		return time.Unix(e.Timestamp, 0).Add(defaultTTL)
+	if err := gz.Close(); err != nil {
+		return nil, err
 	}
-	return time.Time{}
+	return buf.Bytes(), nil
+}
+
+func decodeEntryHeader(raw []byte) (statusCode int, timestamp, expiresAt int64, ok bool) {
+	if len(raw) < entryHeaderSize || raw[0] != entryFormatVersion {
+		return 0, 0, 0, false
+	}
+	statusCode = int(binary.BigEndian.Uint16(raw[1:3]))
+	timestamp = int64(binary.BigEndian.Uint64(raw[3:11]))
+	expiresAt = int64(binary.BigEndian.Uint64(raw[11:19]))
+	return statusCode, timestamp, expiresAt, true
+}
+
+func gunzipBytes(compressed []byte) ([]byte, error) {
+	r, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	return io.ReadAll(r)
 }

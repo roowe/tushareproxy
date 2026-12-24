@@ -1,0 +1,15 @@
+.git
+.github
+.env
+.env.*
+data/
+logs/
+release/
+example/
+scripts/
+proxy.json
+proxy.toml
+tushareproxy
+*.tar.gz
+*.zip
+README.md
